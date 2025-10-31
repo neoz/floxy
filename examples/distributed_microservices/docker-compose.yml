@@ -1,0 +1,87 @@
+version: '3.8'
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: floxy-distributed-postgres
+    environment:
+      POSTGRES_USER: floxy
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: floxy
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U floxy"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - floxy-network
+
+  user-service:
+    build:
+      context: ../..
+      dockerfile: examples/distributed_microservices/user-service/Dockerfile.local
+    container_name: floxy-user-service
+    environment:
+      DATABASE_URL: postgres://floxy:password@postgres:5432/floxy?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - floxy-network
+    restart: on-failure
+
+  payment-service:
+    build:
+      context: ../..
+      dockerfile: examples/distributed_microservices/payment-service/Dockerfile.local
+    container_name: floxy-payment-service
+    environment:
+      DATABASE_URL: postgres://floxy:password@postgres:5432/floxy?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - floxy-network
+    restart: on-failure
+
+  inventory-service:
+    build:
+      context: ../..
+      dockerfile: examples/distributed_microservices/inventory-service/Dockerfile.local
+    container_name: floxy-inventory-service
+    environment:
+      DATABASE_URL: postgres://floxy:password@postgres:5432/floxy?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - floxy-network
+    restart: on-failure
+
+  orchestrator:
+    build:
+      context: ../..
+      dockerfile: examples/distributed_microservices/orchestrator/Dockerfile.local
+    container_name: floxy-orchestrator
+    environment:
+      DATABASE_URL: postgres://floxy:password@postgres:5432/floxy?sslmode=disable
+      PORT: 8080
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - floxy-network
+    restart: on-failure
+
+networks:
+  floxy-network:
+    driver: bridge
+
+volumes:
+  postgres_data:
