@@ -157,8 +157,11 @@ func (engine *Engine) ExecuteNext(ctx context.Context, workerID string) (empty b
 			return nil
 		}
 
+		shouldRemoveFromQueue := true
 		defer func() {
-			_ = engine.store.RemoveFromQueue(ctx, item.ID)
+			if shouldRemoveFromQueue {
+				_ = engine.store.RemoveFromQueue(ctx, item.ID)
+			}
 		}()
 
 		instance, err := engine.store.GetInstance(ctx, item.InstanceID)
@@ -203,6 +206,34 @@ func (engine *Engine) ExecuteNext(ctx context.Context, workerID string) (empty b
 		// Check if this is a compensation
 		if step.Status == StepStatusCompensation {
 			return engine.executeCompensationStep(ctx, instance, step)
+		}
+
+		// Check if this worker has the required handler before executing
+		def, err := engine.store.GetWorkflowDefinition(ctx, instance.WorkflowID)
+		if err != nil {
+			return fmt.Errorf("get workflow definition: %w", err)
+		}
+
+		stepDef, ok := def.Definition.Steps[step.StepName]
+		if ok && stepDef.Type == StepTypeTask {
+			engine.mu.RLock()
+			_, hasHandler := engine.handlers[stepDef.Handler]
+			engine.mu.RUnlock()
+
+			if !hasHandler {
+				// This worker doesn't have the handler - reset and let another worker pick it up
+				_ = engine.store.LogEvent(ctx, instance.ID, &step.ID, EventStepRetry, map[string]any{
+					KeyStepName: step.StepName,
+					KeyMessage:  fmt.Sprintf("worker %s doesn't have handler %s, releasing for other workers", workerID, stepDef.Handler),
+				})
+				// Reset attempted_at so another worker can pick it up
+				if err = engine.store.ResetQueueItem(ctx, item.ID); err != nil {
+					return fmt.Errorf("reset queue item: %w", err)
+				}
+				// Don't remove from queue
+				shouldRemoveFromQueue = false
+				return nil
+			}
 		}
 
 		return engine.executeStep(ctx, instance, step)
@@ -1558,9 +1589,33 @@ func (engine *Engine) notifyJoinSteps(
 			continue
 		}
 
-		isReady, err := engine.store.UpdateJoinState(ctx, instanceID, stepName, completedStepName, success)
-		if err != nil {
+		// Retry logic to handle lock contention from concurrent parallel step completions
+		var isReady bool
+		var err error
+		maxRetries := 5
+		retryDelay := 10 * time.Millisecond
+
+		for attempt := 0; attempt < maxRetries; attempt++ {
+			isReady, err = engine.store.UpdateJoinState(ctx, instanceID, stepName, completedStepName, success)
+			if err == nil {
+				break
+			}
+
+			// If row is locked, retry after a short delay
+			if errors.Is(err, ErrRowLocked) {
+				if attempt < maxRetries-1 {
+					time.Sleep(retryDelay)
+					retryDelay *= 2 // Exponential backoff
+					continue
+				}
+			}
+
+			// For other errors, fail immediately
 			return fmt.Errorf("update join state for %s: %w", stepName, err)
+		}
+
+		if err != nil {
+			return fmt.Errorf("update join state for %s after %d retries: %w", stepName, maxRetries, err)
 		}
 
 		// Additional check: don't consider join ready if there are still pending/running steps
@@ -1569,8 +1624,14 @@ func (engine *Engine) notifyJoinSteps(
 			hasPendingSteps := engine.hasPendingStepsInParallelBranches(ctx, instanceID, stepDef, steps)
 			if hasPendingSteps {
 				isReady = false
-				// Update the join state to reflect that it's not ready
-				_, _ = engine.store.UpdateJoinState(ctx, instanceID, stepName, completedStepName, success)
+				// Update the join state to reflect that it's not ready (retry if locked)
+				for retry := 0; retry < 3; retry++ {
+					_, err := engine.store.UpdateJoinState(ctx, instanceID, stepName, completedStepName, success)
+					if err == nil || !errors.Is(err, ErrRowLocked) {
+						break
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
 			}
 		}
 

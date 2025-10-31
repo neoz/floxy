@@ -280,6 +280,15 @@ func (store *StoreImpl) RemoveFromQueue(ctx context.Context, queueID int64) erro
 	return err
 }
 
+func (store *StoreImpl) ResetQueueItem(ctx context.Context, queueID int64) error {
+	executor := store.getExecutor(ctx)
+
+	const query = `UPDATE workflows.workflow_queue SET attempted_at = NULL, attempted_by = NULL WHERE id = $1`
+	_, err := executor.Exec(ctx, query, queueID)
+
+	return err
+}
+
 func (store *StoreImpl) LogEvent(
 	ctx context.Context,
 	instanceID int64,
@@ -344,7 +353,7 @@ func (store *StoreImpl) UpdateJoinState(
 SELECT waiting_for, completed, failed, join_strategy
 FROM workflows.workflow_join_state
 WHERE instance_id = $1 AND join_step_name = $2
-FOR UPDATE`
+FOR UPDATE SKIP LOCKED`
 
 	var waitingForJSON, completedJSON, failedJSON []byte
 	var strategy JoinStrategy
@@ -353,6 +362,10 @@ FOR UPDATE`
 		&waitingForJSON, &completedJSON, &failedJSON, &strategy,
 	)
 	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			// Row is locked by another transaction
+			return false, ErrRowLocked
+		}
 		return false, err
 	}
 
